@@ -1,0 +1,90 @@
+stages:
+  - build
+  - scan
+  - push
+  - deploy
+  - verify
+
+variables:
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+  DOCKER_TLS_CERTDIR: "/certs"
+
+.docker_template: &docker_template
+  image: docker:24
+  services:
+    - docker:24-dind
+  before_script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+
+build:
+  <<: *docker_template
+  stage: build
+  script:
+    - docker build -t $CI_REGISTRY_IMAGE:$IMAGE_TAG .
+    - docker save $CI_REGISTRY_IMAGE:$IMAGE_TAG | gzip > image.tar.gz
+  artifacts:
+    paths:
+      - image.tar.gz
+    expire_in: 1 hour
+
+trivy_scan:
+  image: aquasec/trivy:latest
+  stage: scan
+  needs: [build]
+  script:
+    - trivy image --exit-code 1 --severity CRITICAL --no-progress $CI_REGISTRY_IMAGE:$IMAGE_TAG
+    - trivy image --format template --template "@contrib/gitlab.tpl" -o gl-container-scanning-report.json $CI_REGISTRY_IMAGE:$IMAGE_TAG
+  artifacts:
+    reports:
+      container_scanning: gl-container-scanning-report.json
+  allow_failure: false
+
+push:
+  <<: *docker_template
+  stage: push
+  needs: [trivy_scan]
+  script:
+    - docker push $CI_REGISTRY_IMAGE:$IMAGE_TAG
+    - docker tag $CI_REGISTRY_IMAGE:$IMAGE_TAG $CI_REGISTRY_IMAGE:latest
+    - docker push $CI_REGISTRY_IMAGE:latest
+  only:
+    - main
+    - tags
+
+deploy_staging:
+  image: bitnami/kubectl:latest
+  stage: deploy
+  needs: [push]
+  environment:
+    name: staging
+  script:
+    - kubectl config set-cluster k8s --server="$KUBE_URL" --certificate-authority="$KUBE_CA"
+    - kubectl config set-credentials ci --token="$KUBE_TOKEN"
+    - kubectl config set-context ci --cluster=k8s --user=ci
+    - kubectl config use-context ci
+    - kubectl set image deployment/app app=$CI_REGISTRY_IMAGE:$IMAGE_TAG -n staging
+    - kubectl rollout status deployment/app -n staging
+  only:
+    - main
+
+deploy_production:
+  image: bitnami/kubectl:latest
+  stage: deploy
+  needs: [deploy_staging]
+  environment:
+    name: production
+  when: manual
+  script:
+    - kubectl set image deployment/app app=$CI_REGISTRY_IMAGE:$IMAGE_TAG -n production
+    - kubectl rollout status deployment/app -n production --timeout=5m
+  only:
+    - tags
+
+smoke_tests:
+  image: curlimages/curl:latest
+  stage: verify
+  needs: [deploy_staging]
+  script:
+    - sleep 15
+    - curl -f "$STAGING_URL/health"
+    - curl -f "$STAGING_URL/ready"
